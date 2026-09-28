@@ -29,8 +29,10 @@ from tqdm import tqdm
 from sklearn.metrics import accuracy_score
 from Arguments import Arguments
 
-torch.manual_seed(52)
-np.random.seed(52)
+seed = 42 #52
+torch.manual_seed(seed)
+np.random.seed(seed)
+random.seed(seed) #12
 
 
 def _load_seer_concept_model(
@@ -192,7 +194,7 @@ def concept_accuracy(
     
     concept_pullback_indices = [None for _ in range(5)]
     results_data = []
-    car_classifiers = [CAR(device, batch_size, kernel="linear") for _ in range(5)]
+    car_classifiers = [CAR(device, batch_size, kernel="rbf") for _ in range(5)]
     cav_classifiers = [CAV(device, batch_size) for _ in range(5)]
     for concept_id in range(5):
         logging.info(f"Now fitting a CAR classifier for Grade {concept_id+1} patients")
@@ -530,6 +532,26 @@ def quantum_concept_importance(
     return summary
 
 
+def train_circuit(circuits, model_root: Path, args, seer_args):
+    for circuit_idx, (single, enta) in enumerate(circuits, start=1):
+        arch_code = [seer_args.n_qubits, seer_args.n_layers]
+        design = single_enta_to_design(single, enta, arch_code)
+
+        model_name = f"model_{args.latent_dim}_circuit_{circuit_idx}"
+
+        logging.info(
+            f"Running SEER experiment {circuit_idx}/{len(circuits)} with model {model_name}"
+        )
+
+        train_model(
+            args.seeds[0],
+            args.batch_size,
+            args.latent_dim,
+            model_name=model_name,
+            model_dir=model_root,
+        )
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -553,8 +575,10 @@ if __name__ == "__main__":
     parser.add_argument("--n_circuits", type=int, default=10)
     args = parser.parse_args()
     args.concept_layer = 1
-    args.repr = "random"
+    args.repr = "pullback"
     args.pullback_top_n = 8
+    args.n_circuits = 10
+    args.seeds = [40]
 
     # Explicit task-style configuration, aligned with mnist_tq_poison pattern.
     SEER_TASK = {
@@ -579,28 +603,20 @@ if __name__ == "__main__":
     all_concept_rows = []
     all_delta_rows = []
     all_pair_rows = []
-    all_qci_rows = []
-   
-    random.seed(12) #22
-    circuits = generate_random_circuits(n_qubits, n_layers, n_circuits)
+    all_qci_rows = []  
+  
+    # circuits = generate_random_circuits(n_qubits, n_layers, n_circuits)
 
-    # for circuit_idx, (single, enta) in enumerate(circuits, start=1):        
-    #     arch_code = [seer_args.n_qubits, seer_args.n_layers]
-    #     design = single_enta_to_design(single, enta, arch_code)
+    import json
+    cache_path = Path.cwd() / "data" / "random_circuits.json"
+    # model_root.mkdir(parents=True, exist_ok=True)
+    # with cache_path.open("w", encoding="utf-8") as f:
+    #     json.dump(circuits, f)
+    # logging.info(f"Saved random circuits to {cache_path}")
 
-    #     model_name = f"model_{args.latent_dim}_circuit_{circuit_idx}"
+    circuits = json.load(cache_path.open("r", encoding="utf-8"))
 
-    #     logging.info(
-    #         f"Running SEER experiment {circuit_idx}/{n_circuits} with model {model_name}"
-    #     )
-
-    #     train_model(
-    #         args.seeds[0],
-    #         args.batch_size,
-    #         args.latent_dim,
-    #         model_name=model_name,
-    #         model_dir=model_root,
-    #     )
+    # train_circuit(circuits, model_root, args, seer_args)
 
     for circuit_idx, (single, enta) in enumerate(circuits, start=1):        
             arch_code = [seer_args.n_qubits, seer_args.n_layers]
@@ -615,69 +631,69 @@ if __name__ == "__main__":
                 f"Running SEER experiment {circuit_idx}/{n_circuits} with model {model_name}"
             )        
 
-            # qci_stats = quantum_concept_importance(
-            #     args.seeds[0],
-            #     args.batch_size,
-            #     args.latent_dim,
-            #     model_name=model_name,
-            #     repr_mode=args.repr,
-            #     pullback_top_n=args.pullback_top_n,
-            #     concept_layer=args.concept_layer,
-            #     save_dir=qci_save_dir,
-            #     model_dir=model_root,
-            # )
-
-            # qci_row = {
-            #     "circuit_id": circuit_idx,
-            # }
-            # for grade in range(1, 6):
-            #     qci_row[f"grade {grade}"] = float(qci_stats[f"Grade {grade}"])
-            # all_qci_rows.append(qci_row)
-
-            # global_stats = global_explanations(
-            #     args.seeds[0],
-            #     args.batch_size,
-            #     args.latent_dim,
-            #     args.plot,
-            #     model_name=model_name,
-            #     repr_mode=args.repr,
-            #     pullback_top_n=args.pullback_top_n,
-            #     pullback_selection_n=args.pullback_selection_n,
-            #     concept_layer=args.concept_layer,
-            #     save_dir=save_dir,
-            #     model_dir=model_root,
-            # )            
-
-            # pair_row = {
-            #     "circuit_id": circuit_idx,
-            # }
-            # for grade in range(1, 6):
-            #     die_score = float(global_stats["dies"][f"Grade {grade}"])
-            #     survive_score = float(global_stats["survives"][f"Grade {grade}"])
-            #     pair_row[f"grade {grade}"] = f"[{die_score:.2f}, {survive_score:.2f}]"
-            # all_pair_rows.append(pair_row)
-
-            concept_stats = concept_accuracy(
+            qci_stats = quantum_concept_importance(
                 args.seeds[0],
                 args.batch_size,
                 args.latent_dim,
                 model_name=model_name,
                 repr_mode=args.repr,
                 pullback_top_n=args.pullback_top_n,
-                pullback_selection_n=args.pullback_selection_n,
                 concept_layer=args.concept_layer,
+                save_dir=qci_save_dir,
                 model_dir=model_root,
-                save_dir=concept_save_dir,
             )
 
-            for method in ["CAR", "CAV"]:
-                row = {
-                    "circuit_id": circuit_idx,
-                    "method": method,
-                }
-                for grade in range(1, 6):
-                    row[f"grade {grade}"] = float(concept_stats[method][f"grade {grade}"])
-                all_concept_rows.append(row)
+            qci_row = {
+                "circuit_id": circuit_idx,
+            }
+            for grade in range(1, 6):
+                qci_row[f"grade {grade}"] = float(qci_stats[f"Grade {grade}"])
+            all_qci_rows.append(qci_row)
+
+            global_stats = global_explanations(
+                args.seeds[0],
+                args.batch_size,
+                args.latent_dim,
+                args.plot,
+                model_name=model_name,
+                repr_mode=args.repr,
+                pullback_top_n=args.pullback_top_n,
+                pullback_selection_n=args.pullback_selection_n,
+                concept_layer=args.concept_layer,
+                save_dir=save_dir,
+                model_dir=model_root,
+            )            
+
+            pair_row = {
+                "circuit_id": circuit_idx,
+            }
+            for grade in range(1, 6):
+                die_score = float(global_stats["dies"][f"Grade {grade}"])
+                survive_score = float(global_stats["survives"][f"Grade {grade}"])
+                pair_row[f"grade {grade}"] = f"[{die_score:.2f}, {survive_score:.2f}]"
+            all_pair_rows.append(pair_row)
+
+            # concept_stats = concept_accuracy(
+            #     args.seeds[0],
+            #     args.batch_size,
+            #     args.latent_dim,
+            #     model_name=model_name,
+            #     repr_mode=args.repr,
+            #     pullback_top_n=args.pullback_top_n,
+            #     pullback_selection_n=args.pullback_selection_n,
+            #     concept_layer=args.concept_layer,
+            #     model_dir=model_root,
+            #     save_dir=concept_save_dir,
+            # )
+
+            # for method in ["CAR", "CAV"]:
+            #     row = {
+            #         "circuit_id": circuit_idx,
+            #         "method": method,
+            #     }
+            #     for grade in range(1, 6):
+            #         row[f"grade {grade}"] = float(concept_stats[method][f"grade {grade}"])
+            #     all_concept_rows.append(row)
 
     if all_concept_rows:
         concept_df = pd.DataFrame(
