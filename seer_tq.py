@@ -39,6 +39,7 @@ def _load_seer_concept_model(
     model_name: str,
     random_seed: int,
     repr_mode: str,
+    design,
     pullback_target_mode: str = "head_absorbed",
     random_top_n: int | None = None,
     concept_layer: int = -1,
@@ -47,23 +48,26 @@ def _load_seer_concept_model(
     device = torch.device("cpu")
     model_path = model_dir / model_name / "vqc_model.pt"
 
+    if design is None:
+        raise ValueError("design must be provided to _load_seer_concept_model().")
+
     base_model = QNet(seer_args, design)
 
-    if model_path.exists():
-        load_result = base_model.load_state_dict(
-            torch.load(model_path, map_location=device),
-            strict=False,
-        )
-        if any(key.startswith("head.") for key in getattr(load_result, "missing_keys", [])):
-            logging.warning(
-                "Loaded checkpoint is missing linear-head parameters. "
-                "The new head will be randomly initialized; retrain this model for valid head-absorbed pullback analysis."
-            )
-    else:
-        logging.info("Loaded shuffled model as no checkpoint was found.")
+    # if model_path.exists():
+    #     load_result = base_model.load_state_dict(
+    #         torch.load(model_path, map_location=device),
+    #         strict=False,
+    #     )
+    #     if any(key.startswith("head.") for key in getattr(load_result, "missing_keys", [])):
+    #         logging.warning(
+    #             "Loaded checkpoint is missing linear-head parameters. "
+    #             "The new head will be randomly initialized; retrain this model for valid head-absorbed pullback analysis."
+    #         )
+    # else:
+    #     logging.info("Loaded shuffled model as no checkpoint was found.")
         
-    base_model.to(device)
-    base_model.eval()
+    # base_model.to(device)
+    # base_model.eval()
     return SeerConceptModelWrapper(
         base_model,
         repr_mode=repr_mode,
@@ -108,11 +112,14 @@ def train_model(
     batch_size: int,
     latent_dim: int,
     model_name: str,
+    design,
     test_fraction: float = 0.1,
     model_dir: Path = Path.cwd() / "results/seer_tq",
     data_dir: Path = Path.cwd() / "data/seer",
 ):
     assert 0 < test_fraction < 1
+    if design is None:
+        raise ValueError("design must be provided to train_model().")
     logging.info("Now fitting a SEER classifier")
     torch.manual_seed(random_seed)
     device =  torch.device("cpu")
@@ -146,6 +153,7 @@ def concept_accuracy(
     batch_size: int,
     latent_dim: int,
     model_name: str,
+    design,
     repr_mode: str = "pullback",
     pullback_top_n: int = 20,
     pullback_selection_n: int = 1024,
@@ -184,6 +192,7 @@ def concept_accuracy(
         model_name,
         random_seed,
         repr_mode=repr_mode,
+        design=design,
         pullback_target_mode="z_sum",
         concept_layer=concept_layer,
         model_dir=model_dir,
@@ -264,11 +273,13 @@ def concept_accuracy(
 
 
 def global_explanations(
+    circuit_idx: int,
     random_seed: int,
     batch_size: int,
     latent_dim: int,
     plot: bool,
     model_name: str,
+    design,
     repr_mode: str = "pullback",
     pullback_top_n: int = 20,
     pullback_selection_n: int = 1024,
@@ -277,6 +288,7 @@ def global_explanations(
     model_dir: Path = Path.cwd() / "results/seer_tq",
     data_dir: Path = Path.cwd() / "data/seer",
     save_dir: Path = Path.cwd() / "results/seer_tq/global_explanations",
+    weight_dir: Path = Path.cwd() / "models/weights",
 ):
     torch.manual_seed(random_seed)
     device =torch.device("cpu")
@@ -306,10 +318,24 @@ def global_explanations(
         model_name,
         random_seed,
         repr_mode=repr_mode,
+        design=design,
         pullback_target_mode="z_sum",
         concept_layer=concept_layer,
         model_dir=model_dir,
     )
+
+    model_path = weight_dir / model_name / "vqc_model.pt"
+
+    if not args.shuffle:
+        model.model.load_state_dict(
+            torch.load(model_path, map_location=device),
+            strict=False,
+        )
+    else:
+        logging.info("Loaded shuffled model as no checkpoint was found.")
+        
+    model.model.to(device)
+    model.model.eval()
 
     test_loss, test_acc = model.model.test_epoch(device, test_loader)
     logging.info(f"Circuit {circuit_idx}: test_loss={test_loss:.4f}, test_acc={test_acc:.4f}")
@@ -393,10 +419,12 @@ def global_explanations(
 
 
 def quantum_concept_importance(
+    circuit_idx: int,
     random_seed: int,
     batch_size: int,
     latent_dim: int,
     model_name: str,
+    design,
     repr_mode: str = "pullback",
     pullback_top_n: int = 20,
     concept_layer: int = -1,
@@ -404,6 +432,7 @@ def quantum_concept_importance(
     model_dir: Path = Path.cwd() / "results/seer_tq",
     data_dir: Path = Path.cwd() / "data/seer",
     save_dir: Path = Path.cwd() / "results/seer_tq/quantum_concept_importance",
+    weight_dir: Path = Path.cwd() / "models/weights"
 ):
     torch.manual_seed(random_seed)
     device = torch.device("cpu")
@@ -434,10 +463,24 @@ def quantum_concept_importance(
         model_name,
         random_seed,
         repr_mode="pullback",
+        design=design,
         pullback_target_mode="z_sum",
         concept_layer=concept_layer,
         model_dir=model_dir,
     )
+
+    model_path = weight_dir / model_name / "vqc_model.pt"
+    
+    if not args.shuffle:
+        model.model.load_state_dict(
+            torch.load(model_path, map_location=device),
+            strict=False,
+        )
+    else:
+        logging.info("Loaded shuffled model as no checkpoint was found.")
+        
+    model.model.to(device)
+    model.model.eval()
 
     test_loss, test_acc = model.model.test_epoch(device, test_loader)
     logging.info(f"Circuit {circuit_idx}: test_loss={test_loss:.4f}, test_acc={test_acc:.4f}")
@@ -544,12 +587,121 @@ def train_circuit(circuits, model_root: Path, args, seer_args):
         )
 
         train_model(
-            args.seeds[0],
+            args.seed,
             args.batch_size,
             args.latent_dim,
             model_name=model_name,
+            design=design,
             model_dir=model_root,
         )
+
+
+def aggregate_global_explanations(circuits, model_root: Path, args, seer_args):
+    all_pair_rows = []
+    for circuit_idx, (single, enta) in enumerate(circuits, start=1):
+        arch_code = [seer_args.n_qubits, seer_args.n_layers]
+        design = single_enta_to_design(single, enta, arch_code)
+
+        model_name = f"model_{args.latent_dim}_circuit_{circuit_idx}"
+        save_dir = model_root / "global_explanations" / f"seer_global_{circuit_idx}"
+
+        logging.info(
+            f"Running global explanations for circuit {circuit_idx}/{len(circuits)} with model {model_name}"
+        )
+
+        global_stats = global_explanations(
+            circuit_idx,
+            args.seed,
+            args.batch_size,
+            args.latent_dim,
+            args.plot,
+            model_name=model_name,
+            design=design,
+            repr_mode=args.repr,
+            pullback_top_n=args.pullback_top_n,
+            pullback_selection_n=args.pullback_selection_n,
+            concept_layer=args.concept_layer,
+            save_dir=save_dir,
+            model_dir=model_root,
+        )
+
+        pair_row = {"circuit_id": circuit_idx}
+        for grade in range(1, 6):
+            die_score = float(global_stats["dies"][f"Grade {grade}"])
+            survive_score = float(global_stats["survives"][f"Grade {grade}"])
+            pair_row[f"grade {grade}"] = f"[{die_score:.2f}, {survive_score:.2f}]"
+        all_pair_rows.append(pair_row)
+
+    if all_pair_rows:
+        pair_df = pd.DataFrame(
+            all_pair_rows,
+            columns=[
+                "circuit_id",
+                "grade 1",
+                "grade 2",
+                "grade 3",
+                "grade 4",
+                "grade 5",
+            ],
+        )
+        pair_df.to_csv(
+            model_root / f"all_circuits_{args.repr}_seed_{args.seed}_shuffle_{args.shuffle}.csv",
+            index=False,
+        )
+        return pair_df
+    return pd.DataFrame(columns=["circuit_id", "grade 1", "grade 2", "grade 3", "grade 4", "grade 5"])
+
+
+def aggregate_quantum_concept_importance(circuits, model_root: Path, args, seer_args):
+    all_qci_rows = []
+    for circuit_idx, (single, enta) in enumerate(circuits, start=1):
+        arch_code = [seer_args.n_qubits, seer_args.n_layers]
+        design = single_enta_to_design(single, enta, arch_code)
+
+        model_name = f"model_{args.latent_dim}_circuit_{circuit_idx}"
+        qci_save_dir = model_root / "quantum_concept_importance" / f"circuit_{circuit_idx}"
+
+        logging.info(
+            f"Running quantum concept importance for circuit {circuit_idx}/{len(circuits)} with model {model_name}"
+        )
+
+        qci_stats = quantum_concept_importance(
+            circuit_idx,
+            args.seed,
+            args.batch_size,
+            args.latent_dim,
+            model_name=model_name,
+            design=design,
+            repr_mode=args.repr,
+            pullback_top_n=args.pullback_top_n,
+            concept_layer=args.concept_layer,
+            save_dir=qci_save_dir,
+            model_dir=model_root,
+        )
+
+        qci_row = {"circuit_id": circuit_idx}
+        for grade in range(1, 6):
+            qci_row[f"grade {grade}"] = float(qci_stats[f"Grade {grade}"])
+        all_qci_rows.append(qci_row)
+
+    if all_qci_rows:
+        qci_df = pd.DataFrame(
+            all_qci_rows,
+            columns=[
+                "circuit_id",
+                "grade 1",
+                "grade 2",
+                "grade 3",
+                "grade 4",
+                "grade 5",
+            ],
+        )
+        qci_df.to_csv(
+            model_root / f"qci_all_circuits_{args.repr}_seed_{args.seed}_shuffle_{args.shuffle}.csv",
+            index=False,
+        )
+        return qci_df
+    return pd.DataFrame(columns=["circuit_id", "grade 1", "grade 2", "grade 3", "grade 4", "grade 5"])
 
 
 if __name__ == "__main__":
@@ -558,7 +710,7 @@ if __name__ == "__main__":
     )
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", type=str, default="global_explanations")
-    parser.add_argument("--seeds", nargs="+", type=int, default=list(range(1, 11)))
+    parser.add_argument("--seed", type=int, default=40)
     parser.add_argument("--batch_size", type=int, default=500)
     parser.add_argument("--latent_dim", type=int, default=50)
     parser.add_argument(
@@ -568,6 +720,7 @@ if __name__ == "__main__":
         choices=["pullback", "local_x", "local_y", "local_z", "random"],
     )
     parser.add_argument("--train", action="store_true", default=False)
+    parser.add_argument("--shuffle", action="store_true", default=False)
     parser.add_argument("--plot", action="store_true", default=True)
     parser.add_argument("--pullback_top_n", type=int, default=20)
     parser.add_argument("--pullback_selection_n", type=int, default=1024)
@@ -575,10 +728,10 @@ if __name__ == "__main__":
     parser.add_argument("--n_circuits", type=int, default=10)
     args = parser.parse_args()
     args.concept_layer = 1
-    args.repr = "pullback"
+    # args.repr = "random"
     args.pullback_top_n = 8
     args.n_circuits = 10
-    args.seeds = [40]
+    # args.seed = 20
 
     # Explicit task-style configuration, aligned with mnist_tq_poison pattern.
     SEER_TASK = {
@@ -600,148 +753,16 @@ if __name__ == "__main__":
     n_qubits = seer_args.n_qubits
     n_circuits = max(1, int(args.n_circuits))
     model_root = Path.cwd() / "results" / "seer_tq"
-    all_concept_rows = []
-    all_delta_rows = []
-    all_pair_rows = []
-    all_qci_rows = []  
-  
     # circuits = generate_random_circuits(n_qubits, n_layers, n_circuits)
 
     import json
     cache_path = Path.cwd() / "data" / "random_circuits.json"
-    # model_root.mkdir(parents=True, exist_ok=True)
-    # with cache_path.open("w", encoding="utf-8") as f:
-    #     json.dump(circuits, f)
-    # logging.info(f"Saved random circuits to {cache_path}")
-
     circuits = json.load(cache_path.open("r", encoding="utf-8"))
+    circuits = circuits[:3]
 
-    # train_circuit(circuits, model_root, args, seer_args)
+    if args.train:
+        train_circuit(circuits, model_root, args, seer_args)
 
-    for circuit_idx, (single, enta) in enumerate(circuits, start=1):        
-            arch_code = [seer_args.n_qubits, seer_args.n_layers]
-            design = single_enta_to_design(single, enta, arch_code)
-    
-            model_name = f"model_{args.latent_dim}_circuit_{circuit_idx}"
-            save_dir = model_root / "global_explanations" / f"seer_global_{circuit_idx}"
-            concept_save_dir = model_root / "concept_accuracy" / f"circuit_{circuit_idx}"
-            qci_save_dir = model_root / "quantum_concept_importance" / f"circuit_{circuit_idx}"
+    aggregate_global_explanations(circuits, model_root, args, seer_args)
+    aggregate_quantum_concept_importance(circuits, model_root, args, seer_args)
 
-            logging.info(
-                f"Running SEER experiment {circuit_idx}/{n_circuits} with model {model_name}"
-            )        
-
-            qci_stats = quantum_concept_importance(
-                args.seeds[0],
-                args.batch_size,
-                args.latent_dim,
-                model_name=model_name,
-                repr_mode=args.repr,
-                pullback_top_n=args.pullback_top_n,
-                concept_layer=args.concept_layer,
-                save_dir=qci_save_dir,
-                model_dir=model_root,
-            )
-
-            qci_row = {
-                "circuit_id": circuit_idx,
-            }
-            for grade in range(1, 6):
-                qci_row[f"grade {grade}"] = float(qci_stats[f"Grade {grade}"])
-            all_qci_rows.append(qci_row)
-
-            global_stats = global_explanations(
-                args.seeds[0],
-                args.batch_size,
-                args.latent_dim,
-                args.plot,
-                model_name=model_name,
-                repr_mode=args.repr,
-                pullback_top_n=args.pullback_top_n,
-                pullback_selection_n=args.pullback_selection_n,
-                concept_layer=args.concept_layer,
-                save_dir=save_dir,
-                model_dir=model_root,
-            )            
-
-            pair_row = {
-                "circuit_id": circuit_idx,
-            }
-            for grade in range(1, 6):
-                die_score = float(global_stats["dies"][f"Grade {grade}"])
-                survive_score = float(global_stats["survives"][f"Grade {grade}"])
-                pair_row[f"grade {grade}"] = f"[{die_score:.2f}, {survive_score:.2f}]"
-            all_pair_rows.append(pair_row)
-
-            # concept_stats = concept_accuracy(
-            #     args.seeds[0],
-            #     args.batch_size,
-            #     args.latent_dim,
-            #     model_name=model_name,
-            #     repr_mode=args.repr,
-            #     pullback_top_n=args.pullback_top_n,
-            #     pullback_selection_n=args.pullback_selection_n,
-            #     concept_layer=args.concept_layer,
-            #     model_dir=model_root,
-            #     save_dir=concept_save_dir,
-            # )
-
-            # for method in ["CAR", "CAV"]:
-            #     row = {
-            #         "circuit_id": circuit_idx,
-            #         "method": method,
-            #     }
-            #     for grade in range(1, 6):
-            #         row[f"grade {grade}"] = float(concept_stats[method][f"grade {grade}"])
-            #     all_concept_rows.append(row)
-
-    if all_concept_rows:
-        concept_df = pd.DataFrame(
-            all_concept_rows,
-            columns=[
-                "circuit_id",
-                "method",
-                "grade 1",
-                "grade 2",
-                "grade 3",
-                "grade 4",
-                "grade 5",
-            ],
-        )
-        concept_df.to_csv(model_root / "concept_accuracy_all_circuits.csv", index=False)
-
-    if all_pair_rows:
-        pair_df = pd.DataFrame(
-            all_pair_rows,
-            columns=[
-                "circuit_id",
-                "grade 1",
-                "grade 2",
-                "grade 3",
-                "grade 4",
-                "grade 5",
-            ],
-        )
-        pair_df.to_csv(
-            model_root
-            / f"all_circuits_{args.repr}_layer_{args.concept_layer}.csv",
-            index=False,
-        )
-
-    if all_qci_rows:
-        qci_df = pd.DataFrame(
-            all_qci_rows,
-            columns=[
-                "circuit_id",
-                "grade 1",
-                "grade 2",
-                "grade 3",
-                "grade 4",
-                "grade 5",
-            ],
-        )
-        qci_df.to_csv(
-            model_root
-            / f"qci_all_circuits_{args.repr}_layer_{args.concept_layer}.csv",
-            index=False,
-        )   
