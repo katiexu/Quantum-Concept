@@ -3,11 +3,28 @@ import torch
 import torch.nn as nn
 import inspect
 import random
+# [MOD] Used by load_or_generate_circuits / resolve_device below.
+import json
+import logging
+from pathlib import Path
 
 
 _LOCAL_PAULI_CACHE = {}
 _LOCAL_PAULI_TORCH_CACHE = {}
 _XYZ_ZZ_OBSERVABLE_CACHE = {}
+# [MOD] Caches / settings of the batched (fast) code paths.
+_XYZ_ZZ_SPARSE_CACHE = {}
+_PULLBACK_CHUNK_SIZE = 64  # samples simulated at once when building tail unitaries
+
+
+# [MOD] Device selection shared by all tasks; the choice itself lives in Arguments.py.
+def resolve_device(device_name: str = "cpu") -> torch.device:
+    name = str(device_name).lower()
+    if name.startswith("cuda") and not torch.cuda.is_available():
+        logging.warning("Arguments.device='cuda' but CUDA is not available; using cpu instead.")
+        name = "cpu"
+    return torch.device(name)
+# [MOD END]
 
 
 def _single_qubit_paulis():
@@ -127,6 +144,52 @@ def _build_xyz_zz_observables(n_qubits: int):
 
     _XYZ_ZZ_OBSERVABLE_CACHE[n_qubits] = (observables, names)
     return observables, names
+
+
+# [MOD] Sparse form of the same observable family, for the batched code paths.
+# Every Pauli string P has exactly one non-zero entry per column c: P[rows[k, c], c] = vals[k, c].
+def _build_xyz_zz_sparse(n_qubits: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    cache_key = (n_qubits, str(device))
+    if cache_key not in _XYZ_ZZ_SPARSE_CACHE:
+        observables, _ = _build_xyz_zz_observables(n_qubits)
+        stacked = np.stack(observables)  # [K, dim, dim]
+        rows = np.abs(stacked).argmax(axis=1)  # [K, dim]
+        vals = np.take_along_axis(stacked, rows[:, None, :], axis=1)[:, 0, :]  # [K, dim]
+        _XYZ_ZZ_SPARSE_CACHE[cache_key] = (
+            torch.from_numpy(rows).to(device),
+            torch.from_numpy(vals).to(device),
+        )
+    return _XYZ_ZZ_SPARSE_CACHE[cache_key]
+
+
+# [MOD] Expectation values <psi|P|psi> of selected observables for a batch of statevectors.
+# Same quantity as state_to_selected_observable_features_torch, without dense matrices.
+def _observable_expectations_sparse(
+    state: torch.Tensor,
+    n_qubits: int,
+    observable_indices: np.ndarray,
+) -> torch.Tensor:
+    rows, vals = _build_xyz_zz_sparse(n_qubits, state.device)
+    idx = torch.as_tensor(np.asarray(observable_indices), dtype=torch.long, device=state.device)
+    rows, vals = rows[idx], vals[idx]  # [M, dim]
+    features = torch.real(
+        (torch.conj(state[:, rows]) * vals.unsqueeze(0) * state.unsqueeze(1)).sum(dim=-1)
+    )
+    return torch.nan_to_num(features.float(), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+# [MOD] Pullback coefficients for a batch of tail unitaries u [B, dim, dim] and a target
+# observable ([dim, dim], or [B, dim, dim] for per-sample targets):
+#   coeff[b, k] = Re Tr(P_k^dagger U_b^dagger T U_b) / Tr(P_k^dagger P_k)
+def _project_pullback_batched(u: torch.Tensor, target: torch.Tensor, n_qubits: int) -> torch.Tensor:
+    dim = 1 << n_qubits
+    o_pullback = torch.matmul(torch.matmul(u.conj().transpose(1, 2), target), u)
+    rows, vals = _build_xyz_zz_sparse(n_qubits, u.device)
+    cols = torch.arange(dim, device=u.device)
+    picked = o_pullback[:, rows, cols]  # [B, K, dim] = O[b, rows[k, c], c]
+    coeff = torch.real((torch.conj(vals).unsqueeze(0) * picked).sum(dim=-1)) / dim
+    return coeff.float()
+# [MOD END]
 
 
 def _select_top_observable_indices(
@@ -250,28 +313,88 @@ def _compute_pullback_coefficients_over_set(
 
     x_tensor = torch.from_numpy(x_set).float()
     x_proc = model.preprocess(x_tensor)
-    coeff_rows = []
-    for idx in range(x_proc.shape[0]):
-        x_np = x_proc[idx].detach().cpu().numpy()
-        if uses_class_conditioned_target:
-            target_obs = build_target_observable(
-                model.args.n_qubits,
-                mode=target_mode,
-                target_label=int(y_arr[idx]),
-                digits_of_interest=list(getattr(model.args, "digits_of_interest", [])),
-            )
-        u_tail = model._build_remaining_unitary(x_np)
-        o_pullback = u_tail.conj().T @ target_obs @ u_tail
-
-        row = []
-        for basis_op in family:
-            denom = float(np.real(np.trace(basis_op.conj().T @ basis_op)))
-            coef = float(np.real(np.trace(basis_op.conj().T @ o_pullback))) / denom
-            row.append(coef)
-        coeff_rows.append(np.array(row, dtype=np.float32))
-
-    coeff_mat = np.stack(coeff_rows, axis=0)
+    # [MOD] Batched pullback (same formula, runs on the model's device) replaces the
+    # per-sample loop over dense 2^n x 2^n matrices, which is too slow for 8 qubits.
+    # [ORIG] coeff_rows = []
+    # [ORIG] for idx in range(x_proc.shape[0]):
+    # [ORIG]     x_np = x_proc[idx].detach().cpu().numpy()
+    # [ORIG]     if uses_class_conditioned_target:
+    # [ORIG]         target_obs = build_target_observable(
+    # [ORIG]             model.args.n_qubits,
+    # [ORIG]             mode=target_mode,
+    # [ORIG]             target_label=int(y_arr[idx]),
+    # [ORIG]             digits_of_interest=list(getattr(model.args, "digits_of_interest", [])),
+    # [ORIG]         )
+    # [ORIG]     u_tail = model._build_remaining_unitary(x_np)
+    # [ORIG]     o_pullback = u_tail.conj().T @ target_obs @ u_tail
+    # [ORIG]
+    # [ORIG]     row = []
+    # [ORIG]     for basis_op in family:
+    # [ORIG]         denom = float(np.real(np.trace(basis_op.conj().T @ basis_op)))
+    # [ORIG]         coef = float(np.real(np.trace(basis_op.conj().T @ o_pullback))) / denom
+    # [ORIG]         row.append(coef)
+    # [ORIG]     coeff_rows.append(np.array(row, dtype=np.float32))
+    # [ORIG]
+    # [ORIG] coeff_mat = np.stack(coeff_rows, axis=0)
+    x_proc = x_proc.detach()
+    n_qubits = model.args.n_qubits
+    coeff_chunks = []
+    with torch.no_grad():
+        for start in range(0, x_proc.shape[0], _PULLBACK_CHUNK_SIZE):
+            x_chunk = x_proc[start:start + _PULLBACK_CHUNK_SIZE]
+            if uses_class_conditioned_target:
+                target = np.stack(
+                    [
+                        build_target_observable(
+                            n_qubits,
+                            mode=target_mode,
+                            target_label=int(label),
+                            digits_of_interest=list(getattr(model.args, "digits_of_interest", [])),
+                        )
+                        for label in y_arr[start:start + _PULLBACK_CHUNK_SIZE]
+                    ]
+                )
+            else:
+                target = target_obs
+            target = torch.from_numpy(np.asarray(target, dtype=np.complex64)).to(x_chunk.device)
+            u_tail = model._remaining_unitaries_batched(x_chunk)
+            coeff_chunks.append(_project_pullback_batched(u_tail, target, n_qubits))
+    coeff_mat = torch.cat(coeff_chunks, dim=0).cpu().numpy()
+    # [MOD END]
     return coeff_mat.astype(np.float32, copy=False), names
+
+
+# [MOD] Head-absorbed pullback coefficients for every class at once (multi-class QCI):
+# entry [b, k] uses the decision direction W[k] - mean(W[other classes]).
+# For a binary head, class 0 gives the same direction as target_mode="head_absorbed".
+def _compute_head_pullback_coefficients_per_class(
+    model,
+    x_set: np.ndarray,
+) -> tuple[np.ndarray, list[str]]:
+    """Return coefficients of shape [n_samples, n_classes, n_observables] and the basis names."""
+    n_qubits = model.args.n_qubits
+    _, names = _build_xyz_zz_observables(n_qubits)
+    n_classes = int(_resolve_head_weight_matrix(model).shape[0])
+    targets = [
+        build_target_observable(n_qubits, mode="head_absorbed", model=model, target_label=class_idx)
+        for class_idx in range(n_classes)
+    ]
+
+    x_proc = model.preprocess(torch.from_numpy(np.asarray(x_set)).float()).detach()
+    coeff_chunks = []
+    with torch.no_grad():
+        targets = [torch.from_numpy(target).to(x_proc.device) for target in targets]
+        for start in range(0, x_proc.shape[0], _PULLBACK_CHUNK_SIZE):
+            u_tail = model._remaining_unitaries_batched(x_proc[start:start + _PULLBACK_CHUNK_SIZE])
+            coeff_chunks.append(
+                torch.stack(
+                    [_project_pullback_batched(u_tail, target, n_qubits) for target in targets],
+                    dim=1,
+                )
+            )
+    coeff = torch.cat(coeff_chunks, dim=0).cpu().numpy()
+    return coeff.astype(np.float32, copy=False), names
+# [MOD END]
 
 
 def _select_top_pullback_observables_per_sample(
@@ -353,12 +476,25 @@ class TaskConceptModelWrapper(nn.Module):
     def q_params_enta(self):
         return self.model.QuantumLayer.q_params_enta
 
+    # [MOD] Device of the wrapped model (cpu or cuda); the batched code paths run on it.
+    def _model_device(self) -> torch.device:
+        try:
+            return next(self.model.parameters()).device
+        except StopIteration:
+            return torch.device("cpu")
+
     def preprocess(self, x: torch.Tensor) -> torch.Tensor:
         bsz = x.shape[0]
+        # [MOD] Run the classical encoder on the model's device.
+        x = x.to(self._model_device())
 
         # Already preprocessed: [B, n_qubits, 4]
         if x.ndim == 3 and x.shape[1] == self.args.n_qubits and x.shape[2] == 4:
             return x
+
+        # [MOD] Image inputs of fc-based models (e.g. mnist8: [B, 1, 28, 28]) are flattened first.
+        if x.ndim > 2 and hasattr(self.model, "fc"):
+            x = x.flatten(1)
 
         # SEER-style tabular preprocessing.
         if x.ndim == 2 and hasattr(self.model, "fc"):
@@ -437,17 +573,74 @@ class TaskConceptModelWrapper(nn.Module):
             u = gate @ u
         return u
 
-    def _get_statevector(self, x_proc: torch.Tensor) -> np.ndarray:
-        dim = 1 << self.args.n_qubits
-        zero_state = np.zeros(dim, dtype=np.complex64)
-        zero_state[0] = 1.0
+    # [MOD] Batched circuit simulation: each gate acts directly on its own qubit axes for the
+    # whole batch, instead of building one dense 2^n x 2^n matrix per gate and per sample.
+    # _build_full_unitary / _build_remaining_unitary above are kept as the reference
+    # implementation (see utils/check_batched_helpers.py).
+    def _apply_design_batched(
+        self,
+        design: list,
+        x_proc: torch.Tensor,
+        state: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply `design` to `state` of shape [B, 2, ..., 2, T] (one axis per qubit, then T)."""
+        q_rot = self.q_params_rot.detach().cpu().numpy()
+        q_enta = self.q_params_enta.detach().cpu().numpy()
+        for op_type, wires, layer in design:
+            if op_type == "U3":
+                qubit = int(wires[0])
+                theta, phi, lam = q_rot[layer][qubit]
+                gate = torch.from_numpy(_u3_matrix(theta, phi, lam)).to(state.device)
+                state = _apply_gate_batched(state, gate, [qubit])
+            elif op_type == "C(U3)":
+                control, target = int(wires[0]), int(wires[1])
+                theta, phi, lam = q_enta[layer][control]
+                gate = torch.from_numpy(_cu3_matrix(theta, phi, lam)).to(state.device)
+                state = _apply_gate_batched(state, gate, [control, target])
+            elif op_type == "data":
+                qubit = int(wires[0])
+                gate = _data_upload_matrices_batched(x_proc[:, qubit])
+                state = _apply_gate_batched(state, gate, [qubit])
+        return state
 
-        rows = []
-        for b_idx in range(x_proc.shape[0]):
-            x_np = x_proc[b_idx].detach().cpu().numpy()
-            u = self._build_full_unitary(x_np)
-            rows.append(u @ zero_state)
-        return np.stack(rows, axis=0)
+    def _statevectors_batched(self, x_proc: torch.Tensor) -> torch.Tensor:
+        """Statevectors [B, 2^n] at the concept cut, on the device of x_proc."""
+        n_qubits = self.args.n_qubits
+        bsz = x_proc.shape[0]
+        x_proc = x_proc.detach()
+        state = torch.zeros((bsz, 1 << n_qubits), dtype=torch.complex64, device=x_proc.device)
+        state[:, 0] = 1.0
+        state = state.reshape([bsz] + [2] * n_qubits + [1])
+        with torch.no_grad():
+            state = self._apply_design_batched(self._selected_design(), x_proc, state)
+        return state.reshape(bsz, 1 << n_qubits)
+
+    def _remaining_unitaries_batched(self, x_proc: torch.Tensor) -> torch.Tensor:
+        """Tail unitaries U_{>L} of shape [B, 2^n, 2^n], on the device of x_proc."""
+        n_qubits = self.args.n_qubits
+        dim = 1 << n_qubits
+        bsz = x_proc.shape[0]
+        x_proc = x_proc.detach()
+        eye = torch.eye(dim, dtype=torch.complex64, device=x_proc.device)
+        state = eye.unsqueeze(0).repeat(bsz, 1, 1).reshape([bsz] + [2] * n_qubits + [dim])
+        with torch.no_grad():
+            state = self._apply_design_batched(self._remaining_design(), x_proc, state)
+        return state.reshape(bsz, dim, dim)
+    # [MOD END]
+
+    def _get_statevector(self, x_proc: torch.Tensor) -> np.ndarray:
+        # [MOD] Use the batched simulation instead of the per-sample dense-unitary loop.
+        # [ORIG] dim = 1 << self.args.n_qubits
+        # [ORIG] zero_state = np.zeros(dim, dtype=np.complex64)
+        # [ORIG] zero_state[0] = 1.0
+        # [ORIG]
+        # [ORIG] rows = []
+        # [ORIG] for b_idx in range(x_proc.shape[0]):
+        # [ORIG]     x_np = x_proc[b_idx].detach().cpu().numpy()
+        # [ORIG]     u = self._build_full_unitary(x_np)
+        # [ORIG]     rows.append(u @ zero_state)
+        # [ORIG] return np.stack(rows, axis=0)
+        return self._statevectors_batched(x_proc).cpu().numpy()
 
     def _get_pullback(self, x_proc: torch.Tensor) -> np.ndarray:
         if self._pullback_observable_indices is None:
@@ -456,16 +649,22 @@ class TaskConceptModelWrapper(nn.Module):
                 "Call set_pullback_observables(...) before pullback inference."
             )
 
-        selected_ops = [
-            self._pullback_observables[int(idx)]
-            for idx in np.asarray(self._pullback_observable_indices, dtype=np.int64)
-        ]
-        observable_tensor = torch.tensor(np.stack(selected_ops), dtype=torch.complex64)
-        statevectors = self._get_statevector(x_proc)
-        state_tensor = torch.from_numpy(statevectors)
-        feat = state_to_selected_observable_features_torch(
-            state_tensor,
-            observable_tensor,
+        # [MOD] Batched statevectors + sparse Pauli expectations (same values, much faster).
+        # [ORIG] selected_ops = [
+        # [ORIG]     self._pullback_observables[int(idx)]
+        # [ORIG]     for idx in np.asarray(self._pullback_observable_indices, dtype=np.int64)
+        # [ORIG] ]
+        # [ORIG] observable_tensor = torch.tensor(np.stack(selected_ops), dtype=torch.complex64)
+        # [ORIG] statevectors = self._get_statevector(x_proc)
+        # [ORIG] state_tensor = torch.from_numpy(statevectors)
+        # [ORIG] feat = state_to_selected_observable_features_torch(
+        # [ORIG]     state_tensor,
+        # [ORIG]     observable_tensor,
+        # [ORIG] ).cpu().numpy().astype(np.float32, copy=False)
+        feat = _observable_expectations_sparse(
+            self._statevectors_batched(x_proc),
+            self.args.n_qubits,
+            self._pullback_observable_indices,
         ).cpu().numpy().astype(np.float32, copy=False)
 
         if self.pullback_sparse_top_n > 0:
@@ -511,14 +710,43 @@ class TaskConceptModelWrapper(nn.Module):
             return [family[int(i)] for i in self._random_indices]
         raise ValueError(f"Unsupported local observable repr_mode: {repr_mode!r}")
 
+    # [MOD] Index version of _observable_matrices_for_repr, for the sparse code path.
+    def _observable_indices_for_repr(self, repr_mode: str) -> np.ndarray:
+        if repr_mode == "random":
+            return np.asarray(self._random_indices, dtype=np.int64)
+        n_qubits = self.args.n_qubits
+        _, names = _build_xyz_zz_observables(n_qubits)
+        name_to_idx = {name: idx for idx, name in enumerate(names)}
+        if repr_mode == "local_x":
+            selected = [f"X{idx}" for idx in range(n_qubits)]
+        elif repr_mode == "local_y":
+            selected = [f"Y{idx}" for idx in range(n_qubits)]
+        elif repr_mode == "local_z":
+            selected = [f"Z{idx}" for idx in range(n_qubits)]
+        elif repr_mode == "local_zz":
+            selected = [
+                f"Z{i_idx}Z{j_idx}"
+                for i_idx in range(n_qubits)
+                for j_idx in range(i_idx + 1, n_qubits)
+            ]
+        else:
+            raise ValueError(f"Unsupported local observable repr_mode: {repr_mode!r}")
+        return np.asarray([name_to_idx[name] for name in selected], dtype=np.int64)
+
     def _get_local_observable_features(self, x_proc: torch.Tensor) -> np.ndarray:
-        statevectors = self._get_statevector(x_proc)
-        observables = self._observable_matrices_for_repr(self.repr_mode)
-        observable_tensor = torch.tensor(np.stack(observables), dtype=torch.complex64)
-        state_tensor = torch.from_numpy(statevectors)
-        return state_to_selected_observable_features_torch(
-            state_tensor,
-            observable_tensor,
+        # [MOD] Batched statevectors + sparse Pauli expectations (same values, much faster).
+        # [ORIG] statevectors = self._get_statevector(x_proc)
+        # [ORIG] observables = self._observable_matrices_for_repr(self.repr_mode)
+        # [ORIG] observable_tensor = torch.tensor(np.stack(observables), dtype=torch.complex64)
+        # [ORIG] state_tensor = torch.from_numpy(statevectors)
+        # [ORIG] return state_to_selected_observable_features_torch(
+        # [ORIG]     state_tensor,
+        # [ORIG]     observable_tensor,
+        # [ORIG] ).cpu().numpy().astype(np.float32, copy=False)
+        return _observable_expectations_sparse(
+            self._statevectors_batched(x_proc),
+            self.args.n_qubits,
+            self._observable_indices_for_repr(self.repr_mode),
         ).cpu().numpy().astype(np.float32, copy=False)
 
     def forward(
@@ -605,11 +833,14 @@ def _resolve_head_weight_matrix(model) -> np.ndarray:
     return weight
 
 
-def _resolve_head_margin_coefficients(head_weight: np.ndarray) -> np.ndarray:
+# [MOD] Added class_idx so multi-class tasks can build one decision direction per class;
+# the default (class 0) keeps the previous behaviour.
+# [ORIG] def _resolve_head_margin_coefficients(head_weight: np.ndarray) -> np.ndarray:
+def _resolve_head_margin_coefficients(head_weight: np.ndarray, class_idx: int = 0) -> np.ndarray:
     """Build fixed signed class-margin coefficients for head-absorbed pullback.
 
     For binary heads this returns W[0] - W[1] (die-survive direction).
-    For multi-class heads this returns one-vs-rest margin for class 0.
+    For multi-class heads this returns one-vs-rest margin for class `class_idx`.
     """
     if head_weight.ndim != 2:
         raise ValueError(f"Expected 2D head weights, got shape {head_weight.shape}.")
@@ -621,11 +852,17 @@ def _resolve_head_margin_coefficients(head_weight: np.ndarray) -> np.ndarray:
             f"(got {n_classes})."
         )
 
-    if n_classes == 2:
-        coeff = head_weight[0] - head_weight[1]
-    else:
-        others = np.mean(head_weight[1:], axis=0)
-        coeff = head_weight[0] - others
+    # [MOD] One-vs-rest margin of class `class_idx` (class_idx=0 reproduces the original code).
+    # [ORIG] if n_classes == 2:
+    # [ORIG]     coeff = head_weight[0] - head_weight[1]
+    # [ORIG] else:
+    # [ORIG]     others = np.mean(head_weight[1:], axis=0)
+    # [ORIG]     coeff = head_weight[0] - others
+    class_idx = int(class_idx)
+    if not (0 <= class_idx < n_classes):
+        raise ValueError(f"class_idx {class_idx} out of range for {n_classes} classes.")
+    others = np.mean(np.delete(head_weight, class_idx, axis=0), axis=0)
+    coeff = head_weight[class_idx] - others
 
     coeff = np.asarray(coeff, dtype=np.float32)
     if np.allclose(coeff, 0.0):
@@ -684,7 +921,12 @@ def build_target_observable(
             )
 
         # Fixed decision direction in head space: die-survive margin for binary heads.
-        coeff = _resolve_head_margin_coefficients(head_weight)
+        # [MOD] target_label (optional) selects the class of the one-vs-rest direction.
+        # [ORIG] coeff = _resolve_head_margin_coefficients(head_weight)
+        coeff = _resolve_head_margin_coefficients(
+            head_weight,
+            class_idx=0 if target_label is None else int(target_label),
+        )
 
         target = np.zeros_like(observables[0], dtype=np.complex64)
         for idx in range(n_qubits):
@@ -762,6 +1004,46 @@ def _cu3_matrix(theta: float, phi: float, lam: float) -> np.ndarray:
     return out
 
 
+# [MOD] Building blocks of the batched circuit simulation.
+def _data_upload_matrices_batched(values: torch.Tensor) -> torch.Tensor:
+    """Batched _data_upload_matrix: values [B, 4] -> gates [B, 2, 2] (ry, rz, rx, ry)."""
+    half = values.to(torch.float64) / 2.0
+    cos, sin = torch.cos(half), torch.sin(half)
+    zero = torch.zeros_like(cos[:, 0])
+
+    def _stack(m00, m01, m10, m11):
+        return torch.stack(
+            [torch.stack([m00, m01], dim=-1), torch.stack([m10, m11], dim=-1)], dim=-2
+        ).to(torch.complex128)
+
+    ry_first = _stack(cos[:, 0], -sin[:, 0], sin[:, 0], cos[:, 0])
+    rz = _stack(
+        torch.complex(cos[:, 1], -sin[:, 1]), zero, zero, torch.complex(cos[:, 1], sin[:, 1])
+    )
+    rx = _stack(
+        cos[:, 2], torch.complex(zero, -sin[:, 2]), torch.complex(zero, -sin[:, 2]), cos[:, 2]
+    )
+    ry_last = _stack(cos[:, 3], -sin[:, 3], sin[:, 3], cos[:, 3])
+    return (ry_last @ rx @ rz @ ry_first).to(torch.complex64)
+
+
+def _apply_gate_batched(state: torch.Tensor, gate: torch.Tensor, qubits: list[int]) -> torch.Tensor:
+    """Apply a gate to `qubits` of a batched state.
+
+    state: [B, 2, ..., 2, T] with one axis per qubit (qubit 0 first, as in _int_to_bits).
+    gate:  [d, d] shared by the batch, or [B, d, d] per sample, with d = 2 ** len(qubits).
+    """
+    n_targets = len(qubits)
+    src = [1 + int(q) for q in qubits]
+    dst = list(range(state.ndim - n_targets, state.ndim))
+    moved = torch.movedim(state, src, dst)
+    shape = moved.shape
+    moved = moved.reshape(shape[0], -1, 1 << n_targets)
+    moved = torch.matmul(moved, gate.transpose(-1, -2))
+    return torch.movedim(moved.reshape(shape), dst, src)
+# [MOD END]
+
+
 def _embed_single_qubit_gate(gate: np.ndarray, qubit: int, n_qubits: int) -> np.ndarray:
     dim = 1 << n_qubits
     out = np.zeros((dim, dim), dtype=np.complex64)
@@ -828,3 +1110,39 @@ def generate_random_circuits(
     if num_circuits == 1:
         return circuits[0]
     return circuits
+
+
+# [MOD] Shared by all tasks (moved here from seer_tq.py): load the cached circuit designs;
+# generate and cache them if the file is missing, so every later run (and the trained
+# weights) uses the same circuit structures.
+def load_or_generate_circuits(
+    cache_path: Path,
+    n_qubits: int,
+    n_layers: int,
+    n_circuits: int,
+    circuit_seed: int = 42,
+):
+    if cache_path.exists():
+        with cache_path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+
+    # generate_random_circuits returns a bare pair (not a list) for a single circuit.
+    n_generate = max(2, int(n_circuits))
+    # Fixed seed for reproducible circuits; the global RNG state is restored afterwards.
+    rng_state = random.getstate()
+    random.seed(circuit_seed)
+    try:
+        circuits = generate_random_circuits(n_qubits, n_layers, n_generate)
+    finally:
+        random.setstate(rng_state)
+    circuits = [[single, enta] for single, enta in circuits]
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_path.open("w", encoding="utf-8") as f:
+        json.dump(circuits, f)
+    logging.info(
+        f"{cache_path} not found: generated {len(circuits)} random circuits "
+        f"({n_qubits} qubits, {n_layers} layers, seed {circuit_seed}) and cached them."
+    )
+    return circuits
+# [MOD END]

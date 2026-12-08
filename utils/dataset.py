@@ -667,6 +667,54 @@ def generate_mnist_concept_dataset(
     return X[rand_perm], y[rand_perm]
 
 
+# [MOD] mnist8 task: MNIST restricted to the digits of interest (0-7). Loading follows
+# CARs_original (torchvision MNIST + ToTensor scaling); the images are kept in memory.
+class MNIST8Dataset(Dataset):
+    def __init__(self, data_dir: Path, train: bool, digits: list[int]):
+        dataset = MNIST(str(data_dir), train=train, download=True)
+        digits = sorted(int(d) for d in digits)
+        keep = torch.isin(dataset.targets, torch.tensor(digits))
+        # Same values as transforms.ToTensor(): [N, 1, 28, 28] floats in [0, 1].
+        self.X = dataset.data[keep].float().div(255.0).unsqueeze(1)
+        # Original digit of each image (used to build the concept sets).
+        self.digits = dataset.targets[keep].long()
+        # Class index in [0, len(digits)); equal to the digit itself for digits 0-7.
+        self.Y = torch.searchsorted(torch.tensor(digits), self.digits)
+
+    def __len__(self):
+        return len(self.X)
+
+    def __getitem__(self, idx):
+        return self.X[idx], self.Y[idx]
+
+
+# [MOD] Concept set for mnist8, as in CARs_original: `subset_size` random positives (digits in
+# concept_classes) and `subset_size` random negatives, shuffled. Returns tensors (X, C) like
+# generate_seer_concept_dataset.
+def generate_mnist8_concept_dataset(
+    dataset: MNIST8Dataset,
+    concept_classes: list[int],
+    subset_size: int,
+    random_seed: int,
+) -> tuple:
+    torch.manual_seed(random_seed)
+    mask = torch.isin(dataset.digits, torch.tensor(sorted(int(c) for c in concept_classes)))
+    positive_idx = torch.nonzero(mask).flatten()
+    negative_idx = torch.nonzero(~mask).flatten()
+    if len(positive_idx) < subset_size or len(negative_idx) < subset_size:
+        raise ValueError(
+            f"Not enough examples for subset_size={subset_size}: "
+            f"positives={len(positive_idx)}, negatives={len(negative_idx)}"
+        )
+    positive_idx = positive_idx[torch.randperm(len(positive_idx))[:subset_size]]
+    negative_idx = negative_idx[torch.randperm(len(negative_idx))[:subset_size]]
+    X = torch.cat([dataset.X[positive_idx], dataset.X[negative_idx]], dim=0)
+    C = torch.cat([torch.ones(subset_size), torch.zeros(subset_size)], dim=0)
+    rand_perm = torch.randperm(len(X))
+    return X[rand_perm], C[rand_perm]
+# [MOD END]
+
+
 def generate_ecg_concept_dataset(concept_class: int, data_dir: Path, train: bool, subset_size: int,
                                  random_seed: int) -> tuple:
     """
