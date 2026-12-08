@@ -304,7 +304,9 @@ class TQLayer(tq.QuantumModule):
 
     def forward(self, x):
         bsz = x.shape[0]
-        x = x.view(bsz,6,4)
+        # [MOD] Use the configured qubit count instead of a hard-coded 6 (needed for mnist8).
+        # [ORIG] x = x.view(bsz,6,4)
+        x = x.view(bsz, self.n_wires, 4)
 
         qdev = tq.QuantumDevice(n_wires=self.n_wires, bsz=bsz, device=x.device)
 
@@ -616,11 +618,18 @@ class QNet(nn.Module):
         self.design = design
         self.QuantumLayer = TQLayer(self.args, self.design)
         self.criterion = nn.CrossEntropyLoss()
-        self.fc = nn.Linear(26, 24)
+        # [MOD] Layer sizes come from the task arguments; the defaults reproduce the SEER
+        # model (26 -> 24, 2 classes), so existing SEER weights still load.
+        # [ORIG] self.fc = nn.Linear(26, 24)
+        self.fc = nn.Linear(getattr(self.args, "input_dim", 26), 4 * self.args.n_qubits)
         # Classical readout head over measured Z expectations.
-        self.head = nn.Linear(self.args.n_qubits, 2)
+        # [ORIG] self.head = nn.Linear(self.args.n_qubits, 2)
+        self.head = nn.Linear(self.args.n_qubits, getattr(self.args, "n_classes", 2))
 
     def forward(self, x):
+        # [MOD] Image inputs (e.g. MNIST [B, 1, 28, 28]) are flattened before fc.
+        if x.ndim > 2:
+            x = x.flatten(1)
         x = self.fc(x)
         exp_val = self.QuantumLayer(x)
         logits = self.head(exp_val)
@@ -628,6 +637,9 @@ class QNet(nn.Module):
         return output
 
     def input_to_representation(self, x):
+        # [MOD] Image inputs are flattened before fc.
+        if x.ndim > 2:
+            x = x.flatten(1)
         x = self.fc(x)
         return self.QuantumLayer(x)
     def train_epoch(
