@@ -13,17 +13,19 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
     
 from utils.dataset import SEERDataset, generate_seer_concept_dataset
-from models.FusionModel import QNet, single_enta_to_design
+from models.FusionModel_new import QNet, single_enta_to_design
 from pathlib import Path
 from torch.utils.data import DataLoader
 from utils.plot import plot_seer_global_explanation, plot_seer_feature_importance
 from explanations.concept import CAR, CAV
 from explanations.feature import CARFeatureImportance
-from utils.quantum_circuit_helpers import (
+from utils.quantum_circuit_helpers_new import (
     SeerConceptModelWrapper,
     _compute_pullback_coefficients_over_set,
     _select_top_observable_indices,
     generate_random_circuits,
+    load_or_generate_circuits,
+    resolve_device,
 )
 from tqdm import tqdm
 from sklearn.metrics import accuracy_score
@@ -44,30 +46,26 @@ def _load_seer_concept_model(
     random_top_n: int | None = None,
     concept_layer: int = -1,
     model_dir: Path = Path.cwd() / "results/seer_tq",
+    weight_dir: Path = Path.cwd() / "models/weights/seer_tq",
+    shuffle: bool = False,
 ) -> SeerConceptModelWrapper:
-    device = torch.device("cpu")
-    model_path = model_dir / model_name / "vqc_model.pt"
+    # [MOD] Checkpoints are task-local and loaded once here for both analyses.
+    device = resolve_device(seer_args.device)
+    model_path = weight_dir / model_name / "vqc_model.pt"
 
     if design is None:
         raise ValueError("design must be provided to _load_seer_concept_model().")
 
     base_model = QNet(seer_args, design)
-
-    # if model_path.exists():
-    #     load_result = base_model.load_state_dict(
-    #         torch.load(model_path, map_location=device),
-    #         strict=False,
-    #     )
-    #     if any(key.startswith("head.") for key in getattr(load_result, "missing_keys", [])):
-    #         logging.warning(
-    #             "Loaded checkpoint is missing linear-head parameters. "
-    #             "The new head will be randomly initialized; retrain this model for valid head-absorbed pullback analysis."
-    #         )
-    # else:
-    #     logging.info("Loaded shuffled model as no checkpoint was found.")
-        
-    # base_model.to(device)
-    # base_model.eval()
+    # [ORIG] The old loader left checkpoint loading commented out and each caller loaded it separately.
+    if shuffle:
+        logging.info("Using a randomly initialized SEER model (--shuffle).")
+    else:
+        if not model_path.exists():
+            raise FileNotFoundError(f"SEER checkpoint not found: {model_path}; train the task first.")
+        base_model.load_state_dict(torch.load(model_path, map_location=device), strict=True)
+    base_model.to(device)
+    base_model.eval()
     return SeerConceptModelWrapper(
         base_model,
         repr_mode=repr_mode,
@@ -114,7 +112,7 @@ def train_model(
     model_name: str,
     design,
     test_fraction: float = 0.1,
-    model_dir: Path = Path.cwd() / "results/seer_tq",
+    model_dir: Path = Path.cwd() / "models/weights/seer_tq",
     data_dir: Path = Path.cwd() / "data/seer",
 ):
     assert 0 < test_fraction < 1
@@ -122,11 +120,17 @@ def train_model(
         raise ValueError("design must be provided to train_model().")
     logging.info("Now fitting a SEER classifier")
     torch.manual_seed(random_seed)
-    device =  torch.device("cpu")
-
-    model_dir = model_dir / model_name
-    if not model_dir.exists():
-        os.makedirs(model_dir)
+    # [MOD] Respect the task-selected device; SEER defaults to CPU in Arguments.py.
+    device = resolve_device(seer_args.device)
+    weight_root = Path(model_dir)
+    final_dir = weight_root / model_name
+    in_progress_dir = weight_root / f"{model_name}_in_progress"
+    if (final_dir / "vqc_model.pt").exists():
+        logging.info("Weights for %s already exist at %s; skipping training.", model_name, final_dir)
+        return
+    if in_progress_dir.exists():
+        raise FileExistsError(f"Incomplete training directory exists: {in_progress_dir}")
+    in_progress_dir.mkdir(parents=True, exist_ok=False)
 
     train_data = SEERDataset(
         str(data_dir / "seer.csv"), random_seed, train=True, test_fraction=test_fraction
@@ -141,11 +145,19 @@ def train_model(
     test_loader = DataLoader(test_data, batch_size, shuffle=False)
 
     model = QNet(seer_args, design)
-    try:
-        model.load_state_dict(torch.load(model_dir / f"vqc_model.pt"), strict=False)
-    except:
-        pass
-    model.fit(device, train_loader, test_loader, model_dir, n_epoch=50, patience=15)
+    # [ORIG] Existing checkpoints were loaded and training continued, mixing separate --train runs.
+    model.fit(
+        device,
+        train_loader,
+        test_loader,
+        in_progress_dir,
+        n_epoch=seer_args.n_epochs,
+        patience=seer_args.patience,
+        lr=seer_args.learning_rate,
+    )
+    if final_dir.exists():
+        raise FileExistsError(f"Weights appeared while training: {final_dir}")
+    in_progress_dir.rename(final_dir)
 
 
 def concept_accuracy(
@@ -288,10 +300,11 @@ def global_explanations(
     model_dir: Path = Path.cwd() / "results/seer_tq",
     data_dir: Path = Path.cwd() / "data/seer",
     save_dir: Path = Path.cwd() / "results/seer_tq/global_explanations",
-    weight_dir: Path = Path.cwd() / "models/weights",
+    weight_dir: Path = Path.cwd() / "models/weights/seer_tq",
 ):
     torch.manual_seed(random_seed)
-    device =torch.device("cpu")
+    # [MOD] The task preset selects CPU or CUDA for analysis.
+    device = resolve_device(seer_args.device)
 
     if not save_dir.exists():
         os.makedirs(save_dir)
@@ -322,20 +335,10 @@ def global_explanations(
         pullback_target_mode="z_sum",
         concept_layer=concept_layer,
         model_dir=model_dir,
+        weight_dir=weight_dir,
+        shuffle=args.shuffle,
     )
-
-    model_path = weight_dir / model_name / "vqc_model.pt"
-
-    if not args.shuffle:
-        model.model.load_state_dict(
-            torch.load(model_path, map_location=device),
-            strict=False,
-        )
-    else:
-        logging.info("Loaded shuffled model as no checkpoint was found.")
-        
-    model.model.to(device)
-    model.model.eval()
+    # [ORIG] Checkpoint loading used to be duplicated in each analysis function.
 
     test_loss, test_acc = model.model.test_epoch(device, test_loader)
     logging.info(f"Circuit {circuit_idx}: test_loss={test_loss:.4f}, test_acc={test_acc:.4f}")
@@ -432,10 +435,11 @@ def quantum_concept_importance(
     model_dir: Path = Path.cwd() / "results/seer_tq",
     data_dir: Path = Path.cwd() / "data/seer",
     save_dir: Path = Path.cwd() / "results/seer_tq/quantum_concept_importance",
-    weight_dir: Path = Path.cwd() / "models/weights"
+    weight_dir: Path = Path.cwd() / "models/weights/seer_tq"
 ):
     torch.manual_seed(random_seed)
-    device = torch.device("cpu")
+    # [MOD] The task preset selects CPU or CUDA for analysis.
+    device = resolve_device(seer_args.device)
 
     if not save_dir.exists():
         os.makedirs(save_dir)
@@ -467,20 +471,10 @@ def quantum_concept_importance(
         pullback_target_mode="z_sum",
         concept_layer=concept_layer,
         model_dir=model_dir,
+        weight_dir=weight_dir,
+        shuffle=args.shuffle,
     )
-
-    model_path = weight_dir / model_name / "vqc_model.pt"
-    
-    if not args.shuffle:
-        model.model.load_state_dict(
-            torch.load(model_path, map_location=device),
-            strict=False,
-        )
-    else:
-        logging.info("Loaded shuffled model as no checkpoint was found.")
-        
-    model.model.to(device)
-    model.model.eval()
+    # [ORIG] The QCI path also loaded checkpoints a second time after wrapper creation.
 
     test_loss, test_acc = model.model.test_epoch(device, test_loader)
     logging.info(f"Circuit {circuit_idx}: test_loss={test_loss:.4f}, test_acc={test_acc:.4f}")
@@ -592,7 +586,7 @@ def train_circuit(circuits, model_root: Path, args, seer_args):
             args.latent_dim,
             model_name=model_name,
             design=design,
-            model_dir=model_root,
+            model_dir=Path.cwd() / "models" / "weights" / "seer_tq",
         )
 
 
@@ -727,38 +721,30 @@ if __name__ == "__main__":
     parser.add_argument("--concept_layer", type=int, default=-1)
     parser.add_argument("--n_circuits", type=int, default=10)
     args = parser.parse_args()
-    args.concept_layer = 1
+    # [ORIG] args.concept_layer = 1
     # args.repr = "random"
-    args.pullback_top_n = 8
-    args.n_circuits = 10
+    # [ORIG] args.pullback_top_n = 8
+    # [ORIG] args.n_circuits = 10
     # args.seed = 20
 
-    # Explicit task-style configuration, aligned with mnist_tq_poison pattern.
-    SEER_TASK = {
-        "task": "SEER",
-        "option": "mix_reg",
-        "n_qubits": 6,
-        "n_layers": 3,
-        "fold": 1,
-        "backend": "tq",
-    }
-
-    seer_args = Arguments(task=SEER_TASK["task"], fold=SEER_TASK["fold"])
-    seer_args.option = SEER_TASK["option"]
-    seer_args.n_qubits = int(SEER_TASK["n_qubits"])
-    seer_args.n_layers = int(SEER_TASK["n_layers"])
-    seer_args.backend = SEER_TASK["backend"]
+    # [MOD] SEER model and analysis settings now come from the task-specific preset.
+    seer_args = Arguments(task="SEER")
+    args.concept_layer = seer_args.concept_layer
+    args.pullback_top_n = seer_args.pullback_top_n
+    args.n_circuits = seer_args.n_circuits
+    args.batch_size = seer_args.batch_size
 
     n_layers = seer_args.n_layers
     n_qubits = seer_args.n_qubits
     n_circuits = max(1, int(args.n_circuits))
     model_root = Path.cwd() / "results" / "seer_tq"
-    # circuits = generate_random_circuits(n_qubits, n_layers, n_circuits)
-
-    import json
-    cache_path = Path.cwd() / "data" / "random_circuits.json"
-    circuits = json.load(cache_path.open("r", encoding="utf-8"))
-    circuits = circuits[:3]
+    # [MOD] Cache task-specific circuits with a full first circuit; keep the old read path commented.
+    # [ORIG] import json
+    # [ORIG] cache_path = Path.cwd() / "data" / "random_circuits.json"
+    # [ORIG] circuits = json.load(cache_path.open("r", encoding="utf-8"))
+    cache_path = Path.cwd() / "data" / "seer" / "random_circuits.json"
+    circuits = load_or_generate_circuits(cache_path, n_qubits, n_layers, n_circuits)
+    circuits = circuits[:seer_args.n_circuits_used]
 
     if args.train:
         train_circuit(circuits, model_root, args, seer_args)
