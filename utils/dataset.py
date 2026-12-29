@@ -783,3 +783,99 @@ def generate_seer_concept_dataset(dataset: SEERDataset, concept_id: int, subset_
     # 最终打乱
     rand_perm = torch.randperm(len(X))
     return X[rand_perm], C[rand_perm]
+
+
+# [MOD] MNIST is split before filtering digits, so train/validation/test remain disjoint.
+class MNISTDigitsDataset(Dataset):
+    def __init__(
+        self,
+        root: Path,
+        split: str,
+        digits_of_interest: list[int],
+        validation_size: int = 10000,
+        split_seed: int = 42,
+    ):
+        if split not in {"train", "val", "test"}:
+            raise ValueError(f"Unsupported MNIST split: {split}")
+        self.root = Path(root)
+        self.split = split
+        self.digits_of_interest = [int(digit) for digit in digits_of_interest]
+        self.digit_to_label = {digit: idx for idx, digit in enumerate(self.digits_of_interest)}
+
+        # [MOD] Read the original IDX files directly; no torchvision processed cache is required.
+        raw_dir = self.root / "MNIST" / "raw"
+
+        def _read_idx(train: bool):
+            prefix = "train" if train else "t10k"
+            image_path = raw_dir / f"{prefix}-images-idx3-ubyte"
+            label_path = raw_dir / f"{prefix}-labels-idx1-ubyte"
+            # [MOD] Download and extract MNIST through torchvision when this split's IDX files are missing.
+            if not image_path.exists() or not label_path.exists():
+                MNIST(str(self.root), train=train, download=True)
+            if not image_path.exists() or not label_path.exists():
+                # [ORIG] raise FileNotFoundError(f"MNIST IDX files are missing under {raw_dir}")
+                raise FileNotFoundError(
+                    f"MNIST IDX files are still missing under {raw_dir} after download"
+                )
+            image_bytes = np.fromfile(image_path, dtype=np.uint8)[16:]
+            labels = np.fromfile(label_path, dtype=np.uint8)[8:]
+            images = torch.from_numpy(image_bytes.reshape(-1, 28, 28).copy())
+            return images, torch.from_numpy(labels.astype(np.int64))
+
+        if split == "test":
+            source_images, source_targets = _read_idx(train=False)
+            candidate_indices = np.arange(len(source_targets))
+        else:
+            source_images, source_targets = _read_idx(train=True)
+            all_indices = np.arange(len(source_targets))
+            train_indices, val_indices = train_test_split(
+                all_indices,
+                test_size=int(validation_size),
+                random_state=int(split_seed),
+                stratify=source_targets.numpy(),
+            )
+            candidate_indices = train_indices if split == "train" else val_indices
+
+        source_targets = source_targets.numpy()
+        allowed = np.isin(source_targets[candidate_indices], self.digits_of_interest)
+        selected_indices = candidate_indices[allowed]
+        self.source_indices = selected_indices.copy()
+        self.images = source_images[selected_indices].clone()
+        self.digits = torch.as_tensor(source_targets[selected_indices], dtype=torch.long)
+        self.targets = torch.tensor(
+            [self.digit_to_label[int(digit)] for digit in self.digits.tolist()], dtype=torch.long
+        )
+        self.X = self.images
+        self.Y = self.targets
+
+    def __len__(self):
+        return len(self.targets)
+
+    def __getitem__(self, index):
+        image = self.images[index].float().unsqueeze(0).div_(255.0)
+        return image, self.targets[index]
+
+
+# [MOD] Draw balanced concept examples from the clean training split only.
+def generate_mnist_digits_concept_dataset(
+    dataset: MNISTDigitsDataset,
+    concept_classes: list[int],
+    subset_size: int,
+    random_seed: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    concept_digits = torch.tensor([int(digit) for digit in concept_classes], dtype=torch.long)
+    positive = torch.nonzero(torch.isin(dataset.digits, concept_digits)).flatten()
+    negative = torch.nonzero(~torch.isin(dataset.digits, concept_digits)).flatten()
+    if len(positive) < subset_size or len(negative) < subset_size:
+        raise ValueError(
+            f"Not enough MNIST examples for subset_size={subset_size}: "
+            f"positives={len(positive)}, negatives={len(negative)}"
+        )
+
+    generator = torch.Generator().manual_seed(int(random_seed))
+    positive = positive[torch.randperm(len(positive), generator=generator)[:subset_size]]
+    negative = negative[torch.randperm(len(negative), generator=generator)[:subset_size]]
+    images = torch.cat((dataset.images[positive], dataset.images[negative]), dim=0).float().unsqueeze(1).div_(255.0)
+    labels = torch.cat((torch.ones(subset_size), torch.zeros(subset_size)))
+    permutation = torch.randperm(len(images), generator=generator)
+    return images[permutation], labels[permutation]
